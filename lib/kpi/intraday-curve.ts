@@ -132,8 +132,14 @@ function buildCurve(rows: SnapshotRow[]): IntradayCurve {
 /** Lookback de 42 días para acumular ~6 muestras por weekday sin incluir señal vieja. */
 const LOOKBACK_DAYS = 42;
 
-export const loadIntradayCurve = unstable_cache(
-  async (): Promise<IntradayCurve> => {
+// unstable_cache SOLO guarda datos serializables (JSON). El objeto IntradayCurve trae un
+// Map (points) y un método (getShare) que NO sobreviven a la Data Cache: al releerse el Map
+// queda como {} y getShare como undefined, y el Operativo truena con "getShare is not a
+// function" en cuanto la caché se calienta. Por eso cacheamos SOLO las filas crudas
+// (serializables) y construimos la curva —con su Map y su getShare— en memoria en cada
+// request vía buildCurve() (barato: agregación en memoria sobre unas cientos de filas).
+const loadSnapshotRows = unstable_cache(
+  async (): Promise<SnapshotRow[]> => {
     const since = new Date(Date.now() - LOOKBACK_DAYS * 86400_000).toISOString().slice(0, 10);
     const { data, error } = await createServerClient()
       .from('kpi_intraday_snapshot')
@@ -141,11 +147,13 @@ export const loadIntradayCurve = unstable_cache(
       .gte('day', since)
       .order('day', { ascending: true })
       .order('mx_hour', { ascending: true });
-    if (error || !data) {
-      return { points: new Map(), closedDays: 0, freshDay: null, getShare: () => null };
-    }
-    return buildCurve(data as SnapshotRow[]);
+    if (error || !data) return [];
+    return data as SnapshotRow[];
   },
-  ['intraday-curve', 'v1'],
+  ['intraday-curve-rows', 'v1'],
   { revalidate: 3600, tags: ['operativo'] },
 );
+
+export async function loadIntradayCurve(): Promise<IntradayCurve> {
+  return buildCurve(await loadSnapshotRows());
+}
