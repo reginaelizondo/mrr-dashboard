@@ -2,6 +2,7 @@ import {
   fetchKPIsByPeriod,
   fetchKPIsByPeriodAndDimension,
   fetchDailySeries,
+  fetchDailySeriesByDimension,
   fetchTableFreshness,
   emptyValues,
   type KPIValues,
@@ -121,8 +122,18 @@ const MOVER_KPIS: KPIKey[] = ['newSubs', 'nsSales', 'spend'];
 const OS_SEGMENTS = ['iOS', 'Android'];
 const LANG_SEGMENTS = ['en', 'es', 'pt'];
 
+/**
+ * Costo unitario por app (bloque fijo diario, pedido por Finanzas dic-2026):
+ * CPNU, CPFT y CAC por OS, ayer vs prom. 7d y vs día típico. iOS y Android siempre;
+ * Web solo si trae datos. Donde no hay denominador (SAFE_DIVIDE null) sale "n/d".
+ */
+const UNIT_COST_KPIS: KPIKey[] = ['cpnu', 'cpft', 'cac'];
+const UNIT_COST_OS = ['iOS', 'Android', 'Web'];
+/** Referencia de presupuesto de CPNU por app (informativo; no cambia ningún cálculo). */
+const CPNU_BUDGET: Record<string, number> = { iOS: 2.56, Android: 0.58 };
+
 /** Alerta semanal por OS: última semana completa vs las 4 previas (ratios = cociente de las sumas). */
-const OS_WEEKLY_KPIS: KPIKey[] = ['conversionRate', 'cac', 'newSubs'];
+const OS_WEEKLY_KPIS: KPIKey[] = ['conversionRate', 'cac', 'cpnu', 'cpft', 'newSubs'];
 const OS_WEEKLY_PRIOR = ['priorWeek', 'week3', 'week4', 'week5'];
 const OS_WEEKLY_MIN_PCT = 10;   // ±10 % vs la base
 const OS_WEEKLY_MIN_SUBS = 50;  // la base necesita ≥ 50 New Subs por semana; si no, es ruido
@@ -567,7 +578,7 @@ function osWeeklyCheck(byOs: Record<string, Record<string, KPIValues>>): OsWeekl
 }
 
 const flagDot = (f: Flag) => (f === 'peor' ? '🔴' : f === 'mejor' ? '🟢' : '⚪');
-const SHORT_LABEL: Partial<Record<KPIKey, string>> = { conversionRate: 'C.R.', cac: 'CAC', newSubs: 'New Subs' };
+const SHORT_LABEL: Partial<Record<KPIKey, string>> = { conversionRate: 'C.R.', cac: 'CAC', cpnu: 'CPNU', cpft: 'CPFT', newSubs: 'New Subs' };
 
 function renderOsWeekly(o: OsWeekly): string {
   const metric = (l: OsWeeklyLine) => `${flagDot(l.flag)} ${SHORT_LABEL[l.key] ?? KPI_LABELS[l.key]} *${fmtValue(l.key, l.value)}* (${fmtDelta(l.key, l.value, l.base) ?? 'n/d'} vs ${fmtValue(l.key, l.base)})`;
@@ -628,12 +639,17 @@ export async function buildDailyBrief(opts: DailyBriefOptions = {}): Promise<Dai
   ];
   const trendKeys = ['week4', 'week3', 'priorWeek', 'lastWeek']; // oldest → newest
 
-  const [totals, byOs, byLang, byCountry, series, freshness] = await Promise.all([
+  const [totals, byOs, byLang, byCountry, series, seriesByOs, freshness] = await Promise.all([
     fetchKPIsByPeriod(periods),
     fetchKPIsByPeriodAndDimension(periods, 'os'),
     fetchKPIsByPeriodAndDimension(periods, 'kinedu_language'),
     fetchKPIsByPeriodAndDimension(periods, 'country'),
     fetchDailySeries(addDays(y, -28), addDays(y, -1)),
+    // No-fatal: si falla, el bloque de costo unitario se queda sin "vs día típico" pero el brief sale igual.
+    fetchDailySeriesByDimension(addDays(y, -28), addDays(y, -1), 'os').catch((e) => {
+      console.error('[brief] serie diaria por OS no disponible:', e instanceof Error ? e.message : e);
+      return [];
+    }),
     fetchTableFreshness(),
   ]);
 
@@ -646,6 +662,36 @@ export async function buildDailyBrief(opts: DailyBriefOptions = {}): Promise<Dai
   const daily = DAY_ORDER.map((k) => compareDaily(k, totals.yesterday, totals.trailing7, totals.sameDow, bands.get(k) ?? null, yDow));
   const dailyAcq = daily.filter((c) => ACQ_ORDER.includes(c.key));
   const dailyMon = daily.filter((c) => MON_ORDER.includes(c.key));
+
+  // Costo unitario por app (CPNU/CPFT/CAC por OS): mismas bandas estacionales que los
+  // totales, pero calculadas por OS con la serie diaria de 28 días. iOS y Android siempre;
+  // Web solo si trae spend/signups/subs. value = ayer; base = ratio de los 7 días (= por día).
+  const osUnitBands = new Map<string, Map<KPIKey, Band | null>>();
+  for (const os of UNIT_COST_OS) {
+    const s = seriesByOs.filter((r) => r.dimension === os);
+    const m = new Map<KPIKey, Band | null>();
+    for (const k of UNIT_COST_KPIS) m.set(k, bandFor(s, k));
+    osUnitBands.set(os, m);
+  }
+  const unitCostOs = UNIT_COST_OS.filter((os) => {
+    if (os === 'iOS' || os === 'Android') return true;
+    const v = byOs.yesterday[os] ?? byOs.trailing7[os];
+    return !!v && ((v.spend ?? 0) > 0 || (v.signups ?? 0) > 0 || (v.newSubs ?? 0) > 0);
+  });
+  const unitCost = unitCostOs.map((os) => ({
+    os,
+    cells: UNIT_COST_KPIS.map((k) => {
+      const band = osUnitBands.get(os)?.get(k) ?? null;
+      const value = byOs.yesterday[os]?.[k] ?? null;
+      return {
+        key: k,
+        value,
+        base: byOs.trailing7[os]?.[k] ?? null,
+        expected: expectedFor(band, yDow),
+        flag: flagFor(k, value, band, yDow),
+      };
+    }),
+  }));
 
   // Week comparisons
   const wtd = showWtd ? WEEK_ORDER.map((k) => compareWindows(k, totals.wtd, totals.wtdPrior)) : null;
@@ -800,10 +846,31 @@ export async function buildDailyBrief(opts: DailyBriefOptions = {}): Promise<Dai
   const weekHdr = (start: string) => dayShortEs(start).split(' ').slice(-1)[0];
   const osTable = () => {
     const fl = (l: OsWeeklyLine | undefined) => (l ? `${fmtValue(l.key, l.value)}  ${flagDot(l.flag)} ${fmtDelta(l.key, l.value, l.base) ?? 'n/d'}` : '—');
-    return table(['OS', 'C.R.', 'CAC', 'New Subs'],
+    return table(['OS', ...OS_WEEKLY_KPIS.map((k) => SHORT_LABEL[k] ?? KPI_LABELS[k])],
       osWeekly.map((o) => [`${o.os} ${flagDot(o.status)}`, ...OS_WEEKLY_KPIS.map((k) => fl(o.lines.find((l) => l.key === k)))]));
   };
   const osLinks = `📊 ${OS_SEGMENTS.map((os) => `<${linkOs(os)}|${os} por semana>`).join(' · ')}`;
+  const cpnuBudgetRef = `Presupuesto CPNU: iOS $${CPNU_BUDGET.iOS.toFixed(2)} · Android $${CPNU_BUDGET.Android.toFixed(2)}`;
+
+  // Bloque fijo "Costo unitario por app" — mismo título todos los días, para que
+  // el resumen diario de Finanzas lo tome automáticamente. CPNU/CPFT/CAC por app.
+  const unitCostBlocks = (): SlackBlock[] => {
+    const cell = (c: { key: KPIKey; value: number | null; base: number | null; expected: number | null; flag: Flag }) => {
+      if (c.value === null) return 'n/d';
+      const d7 = fmtDelta(c.key, c.value, c.base);
+      const dt = fmtDelta(c.key, c.value, c.expected);
+      const seg7 = d7 ? `${dot(c.key, c.value, c.base)} ${d7} 7d` : '';
+      const segT = dt ? `${flagDot(c.flag)} ${dt} típ.` : '';
+      const tail = [seg7, segT].filter(Boolean).join(' · ');
+      return `${fmtValue(c.key, c.value)}${tail ? `  ${tail}` : ''}`;
+    };
+    const rows = unitCost.map((r) => [r.os, ...r.cells.map(cell)]);
+    return [
+      sec(`*Costo unitario por app — ayer (${dayShortEs(y)})*  _(valor · vs prom. 7d · vs ${tipicoLabel})_`),
+      table(['App', ...UNIT_COST_KPIS.map((k) => KPI_LABELS[k])], rows),
+      ctx(`CPNU = Spend/Signups · CPFT = Spend/FT starts · CAC = Spend/New Subs · "n/d" = ese costo no se separa por esa app (sin denominador) · ${cpnuBudgetRef}`),
+    ];
+  };
   const semaforo = (heading: string, comps: Comparison[], baseLabel: string): SlackBlock => {
     const fields = SEMAFORO_KPIS.flatMap((k) => {
       const c = comps.find((x) => x.key === k);
@@ -833,10 +900,12 @@ export async function buildDailyBrief(opts: DailyBriefOptions = {}): Promise<Dai
   mainBlocks.push(semaforo(`Ayer — ${dayShortEs(y)}  (vs prom. 7 días)`, daily, 'vs 7d'));
   if (week) mainBlocks.push(semaforo(`Semana ${rangeShortEs(lwStart, lwEnd)}  (vs semana anterior)`, week, 'vs sem. ant.'));
   else if (wtd) mainBlocks.push(semaforo(`Semana en curso — ${rangeShortEs(wtdStart, y)}  (vs mismos días de la semana pasada)`, wtd, 'vs sem. pas.'));
+  // Bloque fijo diario pedido por Finanzas: costo unitario (CPNU/CPFT/CAC) por app.
+  mainBlocks.push(...unitCostBlocks());
   const osWeeklyBlocks = (): SlackBlock[] => [
     sec(`*Alerta semanal por OS* — semana ${rangeShortEs(lwStart, lwEnd)} vs promedio de las 4 previas  _(🔴/🟢 = ±10 % o más)_`),
     osTable(),
-    ctx(`Semanas de calendario (cada venta cuenta el día que pasó) · las cohortes de signup y de refunds van en el canal de cohortes · ${osLinks}`),
+    ctx(`Semanas de calendario (cada venta cuenta el día que pasó) · ${cpnuBudgetRef} · las cohortes de signup y de refunds van en el canal de cohortes · ${osLinks}`),
   ];
   if (weekly) mainBlocks.push(...osWeeklyBlocks());
   if (causas.length) {

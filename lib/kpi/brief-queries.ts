@@ -172,6 +172,37 @@ ${SELECT_KPIS}
   } catch { return series; }
 }
 
+export interface DailyDimRow extends KPIValues {
+  date: string;
+  dimension: string;
+}
+
+/**
+ * One row per day × value of one dimension, every KPI. Feeds the per-segment noise
+ * bands (e.g. "costo unitario por app"). No replica overlay: only the pure-BigQuery
+ * ratios (CPNU / CPFT / CAC) read these bands, so no calibration is needed here.
+ */
+export async function fetchDailySeriesByDimension(
+  start: string, end: string, dimension: BreakdownDimension
+): Promise<DailyDimRow[]> {
+  const bq = getBigQueryClient();
+  const query = `
+    SELECT CAST(date AS STRING) AS day,
+      COALESCE(CAST(\`${dimension}\` AS STRING), '(null)') AS dimension,
+${SELECT_KPIS}
+    FROM ${KINEDU_OPERATIONAL_TABLE}
+    WHERE date BETWEEN @start AND @end
+    GROUP BY day, dimension
+    ORDER BY day
+  `;
+  const [rows] = await bq.query({ query, params: { start, end } });
+  return (rows as Record<string, unknown>[]).map((row) => ({
+    date: String(row.day),
+    dimension: String(row.dimension),
+    ...rowToValues(row),
+  }));
+}
+
 /** When dbt last rebuilt the table (ISO UTC string), or null if unavailable. */
 export async function fetchTableFreshness(): Promise<string | null> {
   try {
