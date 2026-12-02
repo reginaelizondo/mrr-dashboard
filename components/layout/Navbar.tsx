@@ -10,7 +10,7 @@ import { navItems as navConfig } from '@/lib/nav-config';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel } from '@/components/ui/dropdown-menu';
 
 const ICONS: Record<string, LucideIcon> = {
-  LayoutDashboard, PieChart, UserMinus, RotateCcw, MessageSquare, MessageSquareWarning, Smile, Boxes, Gauge,
+  LayoutDashboard, PieChart, UserMinus, RotateCcw, MessageSquare, MessageSquareWarning, Smile, Boxes, Gauge, BarChart3,
 };
 
 const allItems = navConfig.map(item => ({ ...item, icon: ICONS[item.iconName] }));

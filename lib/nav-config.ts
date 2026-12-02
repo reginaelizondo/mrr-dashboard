@@ -20,5 +20,6 @@ export const navItems: NavItem[] = [
   { label: 'Reviews',         href: '/dashboard/reviews',        iconName: 'MessageSquare' , archived: true },
   { label: 'Voice of Refund', href: '/dashboard/refund-voice',   iconName: 'MessageSquareWarning' , archived: true },
   { label: 'NPS',             href: '/dashboard/nps',            iconName: 'Smile',                 embedSlug: 'nps',       investorTab: true , archived: true },
+  { label: 'Ventas diarias',  href: '/dashboard/ventas-diarias', iconName: 'BarChart3' },
   { label: 'Operativo',       href: '/dashboard/operativo',      iconName: 'Gauge' },
 ];
